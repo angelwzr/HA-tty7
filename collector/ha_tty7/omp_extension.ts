@@ -1,10 +1,11 @@
 // Managed by HA-tty7. Public OMP 18.12.5 lifecycle only; no HA credentials.
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, opendir, rename, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, parse, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 
 type Status = "idle" | "working" | "waiting" | "done" | "unknown";
 type Outcome = "completed" | "failed" | "cancelled";
@@ -26,6 +27,8 @@ interface NativeRecord {
   effort?: string | null;
   session_name?: string | null;
 }
+type Reporter = { id: string; session: string; pane: number; directory?: string };
+type Sample = { owner: Reporter; record: NativeRecord; context: PublicContext };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const uid = () => process.getuid!();
 const safeInteger = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
@@ -49,15 +52,15 @@ function sessionNameScalar(value: unknown): value is string {
   return identifierScalar(value, 256) && !!value.trim() && !/[\u0000-\u001f\u007f-\u009f]/u.test(value);
 }
 
-function namesEnabled(directory: string): boolean {
+async function namesEnabled(directory: string): Promise<boolean> {
   try {
-    const fd = openSync(join(directory, ".names-enabled"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const fd = await open(join(directory, ".names-enabled"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
-      const info = fstatSync(fd);
+      const info = await fd.stat();
       if (!info.isFile() || info.uid !== uid() || (info.mode & 0o7777) !== 0o600 || info.nlink !== 1 || info.size !== 2) return false;
       const bytes = Buffer.alloc(3);
-      return readSync(fd, bytes, 0, 3, 0) === 2 && bytes[0] === 49 && bytes[1] === 10;
-    } finally { closeSync(fd); }
+      return (await fd.read(bytes, 0, 3, 0)).bytesRead === 2 && bytes[0] === 49 && bytes[1] === 10;
+    } finally { await fd.close(); }
   } catch { return false; }
 }
 
@@ -72,49 +75,52 @@ function terminalOutcome(messages: unknown): Outcome | null {
   } catch { return null; }
 }
 
-function withPublicationLock(directory: string, mode: "--shared" | "--exclusive", mutation: () => void): void {
+async function withPublicationLock(directory: string, mode: "--shared" | "--exclusive", mutation: () => Promise<void>): Promise<void> {
   // Persistent inode shared with the collector. Every operation opens a new OFD.
-  const fd = openSync(join(directory, ".publish.lock"), constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+  const fd = await open(join(directory, ".publish.lock"), constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
   try {
-    const info = fstatSync(fd);
+    const info = await fd.stat();
     if (!info.isFile() || info.uid !== uid() || (info.mode & 0o7777) !== 0o600 || info.nlink !== 1) return;
-    const lock = spawnSync("flock", [mode, "--nonblock", "3"], { stdio: ["ignore", "ignore", "ignore", fd], timeout: 1000 });
-    // flock's child shares this open description; closing the retained FD releases it.
-    if (lock.status === 0) mutation();
-  } finally { closeSync(fd); }
+    const lock = spawn("flock", [mode, "--nonblock", "3"], { stdio: ["ignore", "ignore", "ignore", fd.fd], timeout: 1000 });
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    lock.once("error", () => resolve(false));
+    lock.once("exit", code => resolve(code === 0));
+    // The child shares this open description; retain it through the mutation.
+    if (await promise) await mutation();
+  } finally { await fd.close(); }
 }
 
-function recordState(path: string): "present" | "missing" | "unsafe" {
-  try { return ownedRecord(path) ? "present" : "unsafe"; }
+async function recordState(path: string): Promise<"present" | "missing" | "unsafe"> {
+  try { return await ownedRecord(path) ? "present" : "unsafe"; }
   catch (error: unknown) { if (error instanceof Error && "code" in error && error.code === "ENOENT") return "missing"; throw error; }
 }
 
-function ensureDirectory(path: string, privateDirectory = false): void {
-  try { mkdirSync(path, { mode: 0o700 }); } catch (error: unknown) { if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error; }
-  const info = lstatSync(path);
+async function ensureDirectory(path: string, privateDirectory = false): Promise<void> {
+  try { await mkdir(path, { mode: 0o700 }); } catch (error: unknown) { if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error; }
+  const info = await lstat(path);
   if (!info.isDirectory() || info.uid !== uid() || (privateDirectory ? (info.mode & 0o7777) !== 0o700 : (info.mode & 0o022) !== 0)) throw new Error("Unsafe directory");
 }
 
-function statusDirectory(): string {
+async function statusDirectory(): Promise<string> {
   const home = resolve(homedir());
   let parent = dirname(home);
   while (true) {
-    const info = lstatSync(parent);
+    const info = await lstat(parent);
     if (!info.isDirectory() || ![0, uid()].includes(info.uid) || ((info.mode & 0o022) && !(info.mode & 0o1000))) throw new Error("Unsafe ancestry");
     if (parent === parse(parent).root) break;
     parent = dirname(parent);
   }
-  ensureDirectory(home);
+  await ensureDirectory(home);
   let directory = home;
   for (const component of [".local", "share", "ha-tty7", "omp-status"]) {
     directory = join(directory, component);
-    ensureDirectory(directory, component === "ha-tty7" || component === "omp-status");
+    await ensureDirectory(directory, component === "ha-tty7" || component === "omp-status");
   }
   return directory;
 }
 
-function ownedRecord(path: string): boolean {
-  const info = lstatSync(path);
+async function ownedRecord(path: string): Promise<boolean> {
+  const info = await lstat(path);
   return info.isFile() && info.uid === uid() && (info.mode & 0o7777) === 0o600 && info.nlink === 1 && info.size <= 4096;
 }
 
@@ -144,41 +150,44 @@ function generatedRecord(record: unknown, id: string): record is NativeRecord {
     (record.run_id === null || (typeof record.run_id === "string" && record.run_id.length > 0 && record.run_id.length <= 128));
 }
 
-function availableSlot(directory: string): boolean {
+async function availableSlot(directory: string): Promise<boolean> {
   let count = 0;
-  const entries = opendirSync(directory);
+  const entries = await opendir(directory);
   try {
-    for (let entry = entries.readSync(); entry; entry = entries.readSync()) {
+    for (let entry = await entries.read(); entry; entry = await entries.read()) {
       if (!entry.name.endsWith(".json")) continue;
       const id = entry.name.slice(0, -5);
       const path = join(directory, entry.name);
       // Only old, owned generated records may be pruned. Never follow links.
-      if (UUID.test(id) && ownedRecord(path)) {
-        const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      if (UUID.test(id) && await ownedRecord(path)) {
+        const fd = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
         try {
-          const info = fstatSync(fd);
+          const info = await fd.stat();
           if (info.size <= 4096 && info.nlink === 1 && info.uid === uid() && info.isFile() && (info.mode & 0o7777) === 0o600) {
-            const record: unknown = JSON.parse(readFileSync(fd, "utf8"));
-            const current = lstatSync(path);
+            const record: unknown = JSON.parse(await fd.readFile("utf8"));
+            const current = await lstat(path);
             if (generatedRecord(record, id) && Date.now() - record.updated_at_ms >= 60000 && Date.now() - info.mtimeMs >= 60000 &&
                 current.ino === info.ino && current.dev === info.dev && current.mtimeMs === info.mtimeMs && current.size === info.size) {
-              unlinkSync(path);
+              await unlink(path);
               continue;
             }
           }
         } catch { /* Unreadable or invalid records are not ours to remove. */ }
-        finally { closeSync(fd); }
+        finally { await fd.close(); }
       }
       if (++count >= 256) return false;
     }
-  } finally { entries.closeSync(); }
+  } finally { await entries.close(); }
   return true;
 }
 
 export default function haTty7Status(pi: ExtensionAPI): void {
   // Factories are also loaded for children. Only real main callbacks may do IO.
   let context: PublicContext | undefined;
-  let reporter: { id: string; session: string; pane: number; directory: string } | undefined;
+  let reporter: Reporter | undefined;
+  let lastOwner: Reporter | undefined;
+  let pending: Sample | undefined;
+  let publication: Promise<void> | undefined;
   let timer: NodeJS.Timeout | undefined;
   let run: string | null = null;
   let settled = false;
@@ -195,22 +204,94 @@ export default function haTty7Status(pi: ExtensionAPI): void {
   // Public tool_call carries the real agent identity; approval callbacks may not.
   const ownedCalls = new Map<string, string>();
 
+  function schedule(): void {
+    if (publication) return;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    publication = promise;
+    setImmediate(async () => {
+      try {
+        // Keep only the newest waiting sample; retire the last writer before using a new owner.
+        while (true) {
+          if (lastOwner && lastOwner !== reporter) {
+            const owner = lastOwner;
+            lastOwner = undefined;
+            try {
+              const directory = await statusDirectory();
+              if (directory === owner.directory) {
+                await withPublicationLock(directory, "--shared", async () => {
+                  const path = join(directory, `${owner.id}.json`);
+                  if (await recordState(path) === "present") await unlink(path);
+                });
+              }
+            } catch { /* No unsafe cleanup fallback. Stale records expire at the reader. */ }
+          }
+          const next = pending;
+          if (!next) break;
+          pending = undefined;
+          try {
+            const directory = await statusDirectory();
+            if (next.owner !== reporter || (next.owner.directory && next.owner.directory !== directory)) continue;
+            next.owner.directory = directory;
+            lastOwner = next.owner;
+            await publish(directory, next);
+          } catch { /* Local reporting must not interfere with the agent or expose errors. */ }
+        }
+      } finally {
+        publication = undefined;
+        resolve();
+      }
+    });
+  }
+
+  async function publish(directory: string, { owner, record, context }: Sample): Promise<void> {
+    const path = join(directory, `${owner.id}.json`);
+    const commit = async () => {
+      // Check consent and observe the name under the same lock as revocation.
+      if (record.health === "ready" && await namesEnabled(directory) && owner === reporter) {
+        try {
+          if (context.sessionId() === owner.session) {
+            const name = context.sessionName();
+            if (sessionNameScalar(name)) record.session_name = name;
+          }
+        } catch { /* An optional getter cannot alter lifecycle status. */ }
+      }
+      if (owner !== reporter) return;
+      const temporary = join(directory, `.${owner.id}-${randomUUID()}.tmp`);
+      const fd = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+      let renamed = false;
+      try {
+        try { await fd.writeFile(JSON.stringify(record)); await fd.sync(); } finally { await fd.close(); }
+        if (owner !== reporter) return;
+        await rename(temporary, path);
+        renamed = true;
+      } finally {
+        if (!renamed) { try { await unlink(temporary); } catch { /* Only our exclusive temporary. */ } }
+      }
+    };
+    let initial = false;
+    await withPublicationLock(directory, "--shared", async () => {
+      const state = await recordState(path);
+      if (state === "present") await commit();
+      else initial = state === "missing";
+    });
+    if (initial && owner === reporter) {
+      // First publication or a pruned path must recheck capacity under a distinct EX lock.
+      await withPublicationLock(directory, "--exclusive", async () => {
+        if (owner !== reporter) return;
+        const state = await recordState(path);
+        if (state === "unsafe" || (state === "missing" && !await availableSlot(directory))) return;
+        await commit();
+      });
+    }
+  }
+
   function dispose(): void {
     clearInterval(timer);
     timer = undefined;
-    if (reporter) {
-      try {
-        if (statusDirectory() === reporter.directory) {
-          const owner = reporter;
-          withPublicationLock(owner.directory, "--shared", () => {
-            const path = join(owner.directory, `${owner.id}.json`);
-            if (recordState(path) === "present") unlinkSync(path);
-          });
-        }
-      } catch { /* No unsafe cleanup fallback. Stale records expire at the reader. */ }
-    }
     context = undefined;
     reporter = undefined;
+    pending = undefined;
+    if (lastOwner) schedule();
     run = null; settled = false; continuation = false; retry = false; compacting = false;
     asks.clear(); approvals.clear(); ownedCalls.clear();
     terminal = null; retryUnproven = false; inputId = null; inputKey = null;
@@ -276,57 +357,22 @@ export default function haTty7Status(pi: ExtensionAPI): void {
       const current = pi.getThinkingLevel();
       if (metadataScalar(current)) effort = current;
     } catch { /* Independent optional public metadata. */ }
-    const record = {
+    const record: NativeRecord = {
       schema_version: 1, reporter_id: reporter.id, pane_id: reporter.pane,
       session_id: reporter.session, updated_at_ms: Date.now(), status,
       run_id: health === "ready" ? run : null, background_jobs: jobs, health,
       model, effort,
-      session_name: null as string | null,
+      session_name: null,
       outcome: health === "ready" && status === "done" ? terminal : null,
       input_id: health === "ready" && status === "waiting" ? inputId : null,
     };
-    try {
-      const owner = reporter;
-      if (statusDirectory() !== owner.directory) return;
-      const path = join(owner.directory, `${owner.id}.json`);
-      const publish = () => {
-        // Read private label metadata only under the same lock as policy revocation.
-        if (health === "ready" && namesEnabled(owner.directory)) {
-          try {
-            const name = context!.sessionName();
-            if (sessionNameScalar(name)) record.session_name = name;
-          } catch { /* An optional getter cannot alter lifecycle status. */ }
-        }
-        let temporary: string | undefined = join(owner.directory, `.${owner.id}-${randomUUID()}.tmp`);
-        try {
-          const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-          try { writeFileSync(fd, JSON.stringify(record)); fsyncSync(fd); } finally { closeSync(fd); }
-          renameSync(temporary, path);
-          temporary = undefined;
-        } finally { if (temporary) { try { unlinkSync(temporary); } catch { /* Only our exclusive temporary. */ } } }
-      };
-      let initial = false;
-      withPublicationLock(owner.directory, "--shared", () => {
-        const state = recordState(path);
-        if (state === "present") publish();
-        else initial = state === "missing";
-      });
-      if (initial) {
-        // A pruned/first publication must recheck capacity under a distinct EX lock.
-        // Never upgrade or publish in the unlocked gap between the two acquisitions.
-        withPublicationLock(owner.directory, "--exclusive", () => {
-          const state = recordState(path);
-          if (state === "unsafe") return;
-          if (state === "missing" && !availableSlot(owner.directory)) return;
-          publish();
-        });
-      }
-    } catch { /* Local reporting must not interfere with the agent or expose errors. */ }
+    pending = { owner: reporter, record, context };
+    schedule();
   }
 
-  function handle(type: string, event: Event, ctx: ExtensionContext): void {
+  function handle(type: string, event: Event, ctx: ExtensionContext): void | Promise<void> {
     if (ctx.agent?.kind !== "main") return;
-    if (type === "session_shutdown") { dispose(); return; }
+    if (type === "session_shutdown") { dispose(); return publication; }
     const paneText = (process.env.TTY7_PANE ?? "").replace(/^%/, "");
     const pane = Number(paneText);
     if (!process.env.TTY7 || !/^[0-9]+$/.test(paneText) || !safeInteger(pane) || pane <= 0) { dispose(); return; }
@@ -335,12 +381,7 @@ export default function haTty7Status(pi: ExtensionAPI): void {
     if (typeof session !== "string" || !session.length || session.length > 128) { dispose(); return; }
     if (event.sessionId !== undefined && event.sessionId !== session) return;
     if (type === "session_switch" || type === "session_branch" || (reporter && (reporter.session !== session || reporter.pane !== pane))) dispose();
-    if (!reporter) {
-      try {
-        const directory = statusDirectory();
-        reporter = { id: randomUUID(), session, pane, directory };
-      } catch { return; }
-    }
+    reporter ??= { id: randomUUID(), session, pane };
     // Cache only the scalar-observation facade, never event args/results/messages.
     context = {
       agent: ctx.agent,

@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeEach, expect, mock, test } from "bun:test";
-import { chmodSync, closeSync, constants, linkSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -23,8 +23,22 @@ let model: unknown, thinking: unknown;
 let thinkingReader: () => unknown;
 type TestContext = { agent: { kind: string }; model: unknown; sessionManager: { getSessionId: () => string }; isIdle: () => boolean; hasPendingMessages: () => boolean; getAsyncJobSnapshot?: () => unknown };
 const context = (kind = "main"): TestContext => ({ agent: { kind }, get model() { return model; }, sessionManager: { getSessionId: () => session }, isIdle: () => idle, hasPendingMessages: () => pending, getAsyncJobSnapshot: () => snapshot });
-const emit = async (type: string, event: any = {}, ctx = context()) => { await handlers.get(type)?.(Object.defineProperties({ type }, Object.getOwnPropertyDescriptors(event)), ctx); };
-const tick = () => { for (const callback of timers) callback(); };
+let publication: Promise<void>;
+async function observePublication(action: () => void) {
+  const immediate = globalThis.setImmediate;
+  // Capture completion without making OMP's lifecycle handlers wait for the writer.
+  globalThis.setImmediate = ((write: () => Promise<void>) => {
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    publication = promise;
+    return immediate(() => { write().then(resolve, reject); });
+  }) as typeof globalThis.setImmediate;
+  try { action(); } finally { globalThis.setImmediate = immediate; }
+  await publication;
+}
+const emit = (type: string, event: object = {}, ctx = context()) => observePublication(() => {
+  handlers.get(type)?.(Object.defineProperties({ type }, Object.getOwnPropertyDescriptors(event)), ctx);
+});
+const tick = () => observePublication(() => { for (const callback of timers) callback(); });
 function holdPublicationLock(mode = "--exclusive") {
   const fd = openSync(join(directory(), ".publish.lock"), constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
   const result = spawnSync("flock", [mode, "--nonblock", "3"], { stdio: ["ignore", "ignore", "ignore", fd], timeout: 1000 });
@@ -37,6 +51,7 @@ beforeEach(async () => {
   idle = true; pending = false; snapshot = null; session = "main-session";
   model = undefined; thinking = undefined; thinkingReader = () => thinking;
   handlers = new Map(); timers = new Set();
+  publication = Promise.resolve();
   restoreInterval = globalThis.setInterval; restoreClear = globalThis.clearInterval;
   globalThis.setInterval = ((callback: Function, delay: number) => { expect(delay).toBe(2000); timers.add(callback); return { unref() {} }; }) as any;
   globalThis.clearInterval = (() => { timers.clear(); }) as any;
@@ -58,14 +73,14 @@ test("full session names require a private grant and refresh independently of se
   await emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, ctx);
   const first = record();
   expect(first.session_name).toBe(name); expect(first.outcome).toBe("completed");
-  name = "Renamed complete session title still beyond forty characters 😀"; tick();
+  name = "Renamed complete session title still beyond forty characters 😀"; await tick();
   expect(record()).toMatchObject({ session_name: name, run_id: first.run_id, outcome: "completed", health: "ready" });
   const child = context("sub");
   Object.defineProperty(child.sessionManager, "getSessionName", { get() { throw new Error("child name accessed"); } });
   const before = record();
   for (const event of handlers.keys()) await emit(event, {}, child);
   expect(record()).toEqual(before);
-  rmSync(marker); const grantedReads = reads; tick();
+  rmSync(marker); const grantedReads = reads; await tick();
   expect(reads).toBe(grantedReads);
   expect(record()).toMatchObject({ session_name: null, run_id: first.run_id, outcome: "completed", health: "ready" });
 });
@@ -81,7 +96,7 @@ test("unsafe or nonexact naming markers never observe names or disrupt status", 
     else if (mode === "hardlink") linkSync(target, marker);
     else if (mode === "directory") symlinkSync(directory(), marker);
     else writeFileSync(marker, mode === "empty" ? "" : mode === "extra" ? "1\nx" : "1\n", { mode: mode === "public" ? 0o644 : 0o600 });
-    tick();
+    await tick();
     expect(reads).toBe(0); expect(record().session_name ?? null).toBeNull();
     expect(record()).toMatchObject({ health: "ready", status: "idle" });
     rmSync(marker);
@@ -94,12 +109,12 @@ test("name getter errors and invalid scalars clear only optional name metadata",
   Object.defineProperty(ctx.sessionManager, "getSessionName", { value: () => { if (fails) throw new Error("PRIVATE"); return name; } });
   await emit("agent_start", {}, ctx);
   writeFileSync(join(directory(), ".names-enabled"), "1\n", { mode: 0o600 });
-  tick(); const first = record(); expect(first.session_name).toBe(name);
+  await tick(); const first = record(); expect(first.session_name).toBe(name);
   for (const value of [undefined, null, "", " ", 7, {}, ["name"], "😀".repeat(257), "\ud800", "a\nb", "a\u007fb", "a\u0085b"]) {
-    name = value; tick();
+    name = value; await tick();
     expect(record()).toMatchObject({ session_name: null, health: "ready", status: "working", run_id: first.run_id });
   }
-  fails = true; tick();
+  fails = true; await tick();
   expect(record()).toMatchObject({ session_name: null, health: "ready", run_id: first.run_id });
 });
 test("factory and all child callbacks do no filesystem IO and cannot overwrite main", async () => {
@@ -116,12 +131,12 @@ test("initial idle is not completion and unavailable API is unsupported", async 
 });
 test("continuations owner jobs and pending delivery preserve one run until actually settled", async () => {
   await emit("session_start"); idle = false; await emit("agent_start"); const run = record().run_id;
-  idle = true; await emit("agent_end", { willContinue: true }); tick(); expect(record().status).toBe("working");
+  idle = true; await emit("agent_end", { willContinue: true }); await tick(); expect(record().status).toBe("working");
   snapshot = { running: [{ label: "PRIVATE", command: "SECRET" }], delivery: { queued: 0, delivering: false, pendingJobIds: [] } };
   await emit("agent_start"); await emit("agent_end"); expect(record().background_jobs).toBe(1); expect(record().run_id).toBe(run);
-  snapshot = { running: [], delivery: { queued: 1, delivering: true, pendingJobIds: ["PRIVATE"] } }; tick(); expect(record().status).toBe("working");
-  snapshot.delivery = { queued: 0, delivering: false, pendingJobIds: [] }; pending = true; tick(); expect(record().status).toBe("working");
-  pending = false; tick(); expect(record().status).toBe("done"); expect(record().run_id).toBe(run);
+  snapshot = { running: [], delivery: { queued: 1, delivering: true, pendingJobIds: ["PRIVATE"] } }; await tick(); expect(record().status).toBe("working");
+  snapshot.delivery = { queued: 0, delivering: false, pendingJobIds: [] }; pending = true; await tick(); expect(record().status).toBe("working");
+  pending = false; await tick(); expect(record().status).toBe("done"); expect(record().run_id).toBe(run);
   idle = false; await emit("agent_start"); expect(record().run_id).not.toBe(run);
 });
 test("per-call ask and approval waits survive unrelated tool completion", async () => {
@@ -138,14 +153,14 @@ test("per-call ask and approval waits survive unrelated tool completion", async 
 });
 test("retry and compaction cancellation clear continuation without sticking working", async () => {
   idle = false; await emit("agent_start"); await emit("auto_retry_start"); idle = true;
-  await emit("agent_end", { willContinue: true }); await emit("auto_retry_end", { success: false }); tick(); expect(record().status).toBe("done");
+  await emit("agent_end", { willContinue: true }); await emit("auto_retry_end", { success: false }); await tick(); expect(record().status).toBe("done");
   idle = false; await emit("agent_start"); await emit("auto_compaction_start"); idle = true;
-  await emit("agent_end", { willContinue: true }); await emit("auto_compaction_end", { aborted: true, willRetry: false }); tick(); expect(record().status).toBe("done");
+  await emit("agent_end", { willContinue: true }); await emit("auto_compaction_end", { aborted: true, willRetry: false }); await tick(); expect(record().status).toBe("done");
 });
 test("switch resets state removes previous record and stale context cannot fabricate done", async () => {
   idle = false; await emit("agent_start"); const previous = files()[0];
   session = "new-session"; idle = true; await emit("session_switch"); expect(files()).toHaveLength(1); expect(files()[0]).not.toBe(previous); expect(record().status).toBe("idle");
-  session = "unannounced-switch"; tick(); expect(files()).toEqual([]);
+  session = "unannounced-switch"; await tick(); expect(files()).toEqual([]);
   await emit("session_start"); expect(record().status).toBe("idle"); await emit("session_shutdown"); expect(files()).toEqual([]); expect(timers.size).toBe(0);
 });
 test("unsafe status directory never follows symlink or repairs public permissions", async () => {
@@ -157,7 +172,7 @@ test("outside tty7 produces no reporter", async () => { delete process.env.TTY7;
 test("heartbeat samples safely without leaking getters or creating unsupported done", async () => {
   const ctx = context();
   ctx.getAsyncJobSnapshot = () => { throw new Error("PRIVATE_DIAGNOSTIC"); };
-  await emit("session_start", {}, ctx); tick();
+  await emit("session_start", {}, ctx); await tick();
   expect(record().health).toBe("unsupported"); expect(record().status).toBe("unknown"); expect(record().run_id).toBeNull();
   expect(readFileSync(join(directory(), files()[0]), "utf8")).not.toContain("PRIVATE_DIAGNOSTIC");
 });
@@ -169,11 +184,11 @@ test("native metadata samples live model and thinking-only changes at heartbeat 
   const first = record();
   expect(first.model).toBe("openai/gpt-5"); expect(first.effort).toBe("high");
   expect(first.status).toBe("working"); expect(first.health).toBe("ready"); expect(first.run_id).not.toBeNull();
-  model = { provider: "anthropic", id: "claude-sonnet" }; tick();
+  model = { provider: "anthropic", id: "claude-sonnet" }; await tick();
   expect(record()).toMatchObject({ reporter_id: first.reporter_id, session_id: first.session_id, run_id: first.run_id, status: "working", health: "ready", model: "anthropic/claude-sonnet", effort: "high" });
-  thinking = "off"; tick();
+  thinking = "off"; await tick();
   expect(record()).toMatchObject({ reporter_id: first.reporter_id, session_id: first.session_id, run_id: first.run_id, status: "working", health: "ready", model: "anthropic/claude-sonnet", effort: "off" });
-  thinking = "low"; tick();
+  thinking = "low"; await tick();
   expect(record().effort).toBe("low"); expect(record().run_id).toBe(first.run_id);
   const text = readFileSync(join(directory(), files()[0]), "utf8");
   expect(text).not.toMatch(/PRIVATE|apiKey|baseUrl|"name"/);
@@ -193,7 +208,7 @@ test("native metadata reads only public provider id and thinking scalars, never 
   thinkingReader = () => { throw new Error("PRIVATE_CHILD_THINKING"); };
   for (const name of handlers.keys()) await emit(name, {}, child);
   expect(record()).toEqual(first); expect(privateReads).toBe(0);
-  thinkingReader = () => "off"; tick();
+  thinkingReader = () => "off"; await tick();
   expect(record()).toMatchObject({ model: "custom/real-model", effort: "off", run_id: first.run_id, status: "working", health: "ready" });
   expect(privateReads).toBe(0);
   expect(readFileSync(join(directory(), files()[0]), "utf8")).not.toMatch(/PRIVATE|apiKey|baseURL|baseUrl|objectFields|toJSON/);
@@ -202,18 +217,18 @@ test("native metadata absence and independent getter failures remain null withou
   idle = false; const ctx = context();
   await emit("agent_start", {}, ctx); const first = record();
   expect(first.model).toBeNull(); expect(first.effort).toBeNull();
-  model = { provider: "openai", id: "gpt-5" }; thinking = "off"; tick();
+  model = { provider: "openai", id: "gpt-5" }; thinking = "off"; await tick();
   expect(record()).toMatchObject({ model: "openai/gpt-5", effort: "off" });
   Object.defineProperty(ctx, "model", { configurable: true, get() { throw new Error("PRIVATE_MODEL_FAILURE"); } });
-  tick();
+  await tick();
   expect(record()).toMatchObject({ model: null, effort: "off", health: "ready", status: "working", run_id: first.run_id });
   Object.defineProperty(ctx, "model", { configurable: true, get() { return model; } });
-  thinkingReader = () => { throw new Error("PRIVATE_THINKING_FAILURE"); }; tick();
+  thinkingReader = () => { throw new Error("PRIVATE_THINKING_FAILURE"); }; await tick();
   expect(record()).toMatchObject({ model: "openai/gpt-5", effort: null, health: "ready", status: "working", run_id: first.run_id });
   model = { get provider() { throw new Error("PRIVATE_PROVIDER_FAILURE"); }, id: "gpt-5" };
-  thinkingReader = () => "off"; tick();
+  thinkingReader = () => "off"; await tick();
   expect(record()).toMatchObject({ model: null, effort: "off", health: "ready", status: "working", run_id: first.run_id });
-  model = { provider: "openai", get id() { throw new Error("PRIVATE_ID_FAILURE"); } }; tick();
+  model = { provider: "openai", get id() { throw new Error("PRIVATE_ID_FAILURE"); } }; await tick();
   expect(record()).toMatchObject({ model: null, effort: "off", health: "ready", status: "working", run_id: first.run_id });
   expect(readFileSync(join(directory(), files()[0]), "utf8")).not.toContain("PRIVATE");
 });
@@ -221,13 +236,13 @@ test("native metadata rejects non-scalars blank unbounded and invalid Unicode wi
   idle = false; await emit("agent_start"); const first = record();
   const invalid = [undefined, null, "", " \t", 7, {}, ["high"], "x".repeat(129), "\ud800", "\udc00", "a\ud800b"];
   for (const value of invalid) {
-    model = { provider: "p", id: value }; thinking = value; tick();
+    model = { provider: "p", id: value }; thinking = value; await tick();
     expect(record()).toMatchObject({ model: null, effort: null, health: "ready", status: "working", run_id: first.run_id });
-    model = { provider: value, id: "m" }; tick(); expect(record().model).toBeNull();
+    model = { provider: value, id: "m" }; await tick(); expect(record().model).toBeNull();
   }
-  model = { provider: "p".repeat(64), id: "m".repeat(64) }; thinking = "off"; tick();
+  model = { provider: "p".repeat(64), id: "m".repeat(64) }; thinking = "off"; await tick();
   expect(record().model).toBeNull(); expect(record().effort).toBe("off");
-  model = { provider: "p", id: "😀".repeat(126) }; thinking = "😀".repeat(128); tick();
+  model = { provider: "p", id: "😀".repeat(126) }; thinking = "😀".repeat(128); await tick();
   expect(record().model).toBe(`p/${"😀".repeat(126)}`); expect(record().effort).toBe("😀".repeat(128));
   expect(record()).toMatchObject({ health: "ready", status: "working", run_id: first.run_id });
 });
@@ -236,7 +251,7 @@ test("initial busy public context is observed but no history is inspected", asyn
   const ctx = context();
   Object.defineProperty(ctx.sessionManager, "getEntries", { get() { throw new Error("private history accessed"); } });
   await emit("session_start", {}, ctx); expect(record().status).toBe("working"); expect(record().run_id).not.toBeNull();
-  idle = true; tick(); expect(record().status).toBe("done");
+  idle = true; await tick(); expect(record().status).toBe("done");
 });
 test("directory cap does not create an extra live record", async () => {
   await emit("session_start"); const fixture = record(); await emit("session_shutdown");
@@ -279,12 +294,49 @@ test("public session branch replaces main identity immediately", async () => {
   expect(files()).toHaveLength(1); expect(files()[0]).not.toBe(previous);
   expect(record().session_id).toBe("branched-main"); expect(record().status).toBe("idle"); expect(record().run_id).toBeNull();
 });
+test("the event loop can release a stalled publication without exposing a partial record", async () => {
+  await emit("session_start");
+  const path = join(directory(), files()[0]);
+  const original = openSync(path, "r");
+  const bin = join(home, "bin");
+  const started = join(home, "flock-started"), release = join(home, "flock-release");
+  process.env.TEST_FLOCK = Bun.which("flock")!;
+  process.env.TEST_FLOCK_STARTED = started;
+  process.env.TEST_FLOCK_RELEASE = release;
+  mkdirSync(bin);
+  writeFileSync(join(bin, "flock"), `#!/bin/sh
+: > "$TEST_FLOCK_STARTED"
+while [ ! -e "$TEST_FLOCK_RELEASE" ]; do sleep 0.01; done
+exec "$TEST_FLOCK" "$@"
+`, { mode: 0o700 });
+  process.env.PATH = `${bin}:${process.env.PATH}`;
+  idle = false;
+  const { promise: blocked, resolve } = Promise.withResolvers<string>();
+  const watcher = watch(home, (_, name) => { if (name === "flock-started") resolve("blocked"); });
+  const publishing = emit("agent_start");
+  try {
+    expect(await Promise.race([blocked, publishing.then(() => "finished")])).toBe("blocked");
+    expect(record().status).toBe("idle");
+    model = { provider: "test", id: "latest" };
+    const queued = tick();
+    writeFileSync(release, "");
+    await Promise.all([publishing, queued]);
+    expect(record()).toMatchObject({ status: "working", model: "test/latest" });
+    expect(JSON.parse(readFileSync(original, "utf8")).status).toBe("idle");
+  } finally {
+    watcher.close();
+    writeFileSync(release, "");
+    await publishing;
+    closeSync(original);
+  }
+});
+
 test("contended publication and shutdown leave a paused writer record unchanged", async () => {
   await emit("session_start");
   const path = join(directory(), files()[0]); const original = readFileSync(path, "utf8");
   const fd = holdPublicationLock(); const lockInode = statSync(join(directory(), ".publish.lock")).ino;
   try {
-    idle = false; await emit("agent_start"); tick();
+    idle = false; await emit("agent_start"); await tick();
     expect(readFileSync(path, "utf8")).toBe(original);
     await emit("session_shutdown");
     expect(readFileSync(path, "utf8")).toBe(original);
@@ -301,7 +353,7 @@ test("startup pruning waits for paused writer then atomically publishes after re
     await emit("session_start");
     expect(files()).toEqual([`${id}.json`]); expect(readFileSync(path, "utf8")).toBe(original);
   } finally { closeSync(fd); }
-  tick();
+  await tick();
   expect(files()).toHaveLength(1); expect(files()).not.toContain(`${id}.json`); expect(record().health).toBe("ready");
   expect(statSync(join(directory(), ".publish.lock")).mode & 0o7777).toBe(0o600);
 });
@@ -309,7 +361,7 @@ test("paused shared writer does not block another reporter heartbeat", async () 
   await emit("session_start"); const run = record().run_id;
   const fd = holdPublicationLock("--shared");
   try {
-    idle = false; await emit("agent_start"); tick();
+    idle = false; await emit("agent_start"); await tick();
     expect(record().status).toBe("working"); expect(record().run_id).not.toBe(run);
   } finally { closeSync(fd); }
 });
@@ -320,15 +372,15 @@ test("pruned writer path must reacquire exclusive before capacity check and repu
     const id = randomUUID(); writeFileSync(join(directory(), `${id}.json`), JSON.stringify({ ...fixture, reporter_id: id }), { mode: 0o600 });
   }
   const fd = holdPublicationLock("--shared");
-  try { tick(); expect(files()).toHaveLength(256); expect(files()).not.toContain(originalName); }
+  try { await tick(); expect(files()).toHaveLength(256); expect(files()).not.toContain(originalName); }
   finally { closeSync(fd); }
-  tick(); expect(files()).toHaveLength(256); expect(files()).not.toContain(originalName);
+  await tick(); expect(files()).toHaveLength(256); expect(files()).not.toContain(originalName);
 });
 test("symlinked persistent lock is refused without touching its target", async () => {
   await emit("session_start"); await emit("session_shutdown");
   const lock = join(directory(), ".publish.lock"); rmSync(lock, { force: true });
   const target = join(home, "unrelated-lock-target"); writeFileSync(target, "untouched", { mode: 0o600 });
-  symlinkSync(target, lock); await emit("session_start"); tick();
+  symlinkSync(target, lock); await emit("session_start"); await tick();
   expect(files()).toEqual([]); expect(readFileSync(target, "utf8")).toBe("untouched");
 });
 
@@ -340,7 +392,7 @@ test("terminal lifecycle evidence separates normal finish failure and cancellati
     const message = { role: "assistant", stopReason, get content() { privateReads++; throw new Error("PRIVATE_TEXT"); } };
     idle = true;
     await emit("agent_end", { messages: [message], willContinue: false });
-    tick();
+    await tick();
     expect(record().outcome).toBe(outcome);
     expect(record().input_id).toBeNull();
   }
@@ -355,30 +407,30 @@ test("terminal lifecycle evidence separates normal finish failure and cancellati
 test("only a terminal assistant envelope proves an outcome, never an idle heartbeat", async () => {
   for (const messages of [undefined, [], [{}], [{ role: "assistant" }], [{ role: "assistant", stopReason: "length" }], [{ role: "assistant", stopReason: "toolUse" }], [{ role: "assistant", stopReason: "stop" }, { role: "toolResult" }], [{ role: "assistant", stopReason: {} }]]) {
     idle = false; await emit("agent_start"); idle = true;
-    await emit("agent_end", { messages }); tick();
+    await emit("agent_end", { messages }); await tick();
     expect(record()).toMatchObject({ status: "done", outcome: null, input_id: null });
   }
-  idle = false; await emit("agent_start"); idle = true; tick();
+  idle = false; await emit("agent_start"); idle = true; await tick();
   expect(record().outcome).toBeNull();
 });
 
 test("continuation retry and background delivery cannot publish a stale normal finish", async () => {
   const messages = [{ role: "assistant", stopReason: "stop" }];
   idle = false; await emit("agent_start"); const run = record().run_id; idle = true;
-  await emit("agent_end", { messages, willContinue: true }); tick();
+  await emit("agent_end", { messages, willContinue: true }); await tick();
   expect(record()).toMatchObject({ status: "working", outcome: null, run_id: run });
-  await emit("agent_start"); await emit("agent_end", { messages, awaitingAsyncWork: true }); tick();
+  await emit("agent_start"); await emit("agent_end", { messages, awaitingAsyncWork: true }); await tick();
   expect(record()).toMatchObject({ status: "working", outcome: null, run_id: run });
   await emit("agent_start");
   snapshot = { running: [{}], delivery: { queued: 0, delivering: false, pendingJobIds: [] } };
   await emit("agent_end", { messages }); expect(record().outcome).toBeNull();
   snapshot = { running: [], delivery: { queued: 1, delivering: true, pendingJobIds: ["private-job"] } };
-  tick(); expect(record().outcome).toBeNull();
-  snapshot = null; pending = true; tick(); expect(record().outcome).toBeNull();
-  pending = false; tick(); expect(record()).toMatchObject({ status: "done", outcome: "completed", run_id: run });
+  await tick(); expect(record().outcome).toBeNull();
+  snapshot = null; pending = true; await tick(); expect(record().outcome).toBeNull();
+  pending = false; await tick(); expect(record()).toMatchObject({ status: "done", outcome: "completed", run_id: run });
   idle = false; await emit("agent_start"); await emit("auto_retry_start"); idle = true;
   await emit("auto_retry_end", { success: false, get finalError() { throw new Error("PRIVATE_ERROR"); } });
-  await emit("agent_end", { messages }); tick(); expect(record().outcome).toBeNull();
+  await emit("agent_end", { messages }); await tick(); expect(record().outcome).toBeNull();
 });
 
 test("opaque request identities survive unrelated events and same-request flaps without reverting", async () => {
@@ -387,7 +439,7 @@ test("opaque request identities survive unrelated events and same-request flaps 
   await emit("tool_execution_start", { toolName: "ask", toolCallId: "private-request" });
   const first = record().input_id;
   expect(typeof first).toBe("string"); expect(first).not.toContain("private-request");
-  tick(); await emit("tool_execution_end", { toolCallId: "unrelated" });
+  await tick(); await emit("tool_execution_end", { toolCallId: "unrelated" });
   expect(record().input_id).toBe(first);
   await emit("tool_execution_end", { toolCallId: "private-request" }); expect(record().input_id).toBeNull();
   await emit("tool_call", { toolName: "ask", toolCallId: "private-request" });
@@ -405,7 +457,7 @@ test("malformed lifecycle scalars and unavailable public APIs erase terminal pro
   for (const field of ["willContinue", "awaitingAsyncWork"]) {
     idle = false; await emit("agent_start"); idle = true;
     await emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }], [field]: "false" });
-    tick(); expect(record().outcome).toBeNull();
+    await tick(); expect(record().outcome).toBeNull();
   }
   idle = false; await emit("agent_start"); idle = true;
   const ctx = context();
@@ -414,7 +466,7 @@ test("malformed lifecycle scalars and unavailable public APIs erase terminal pro
   ctx.getAsyncJobSnapshot = () => ({ running: [], delivery: { queued: -1, delivering: false, pendingJobIds: [] } });
   await emit("session_start", {}, ctx);
   expect(record()).toMatchObject({ health: "unsupported", outcome: null, input_id: null, run_id: null });
-  ctx.getAsyncJobSnapshot = () => null; tick(); expect(record().outcome).toBeNull();
+  ctx.getAsyncJobSnapshot = () => null; await tick(); expect(record().outcome).toBeNull();
 });
 
 test("cancelled retry cannot revive its earlier error or stop envelope", async () => {
@@ -423,9 +475,9 @@ test("cancelled retry cannot revive its earlier error or stop envelope", async (
     await emit("auto_retry_start");
     idle = true; await emit("agent_end", { messages: [{ role: "assistant", stopReason }], willContinue: true });
     await emit("auto_retry_end", { success: false });
-    tick(); expect(record()).toMatchObject({ status: "done", outcome: null, run_id: run });
+    await tick(); expect(record()).toMatchObject({ status: "done", outcome: null, run_id: run });
     await emit("agent_end", { messages: [{ role: "assistant", stopReason }] });
-    tick(); expect(record().outcome).toBeNull();
+    await tick(); expect(record().outcome).toBeNull();
     await emit("agent_end", { messages: [{ role: "assistant", stopReason: "aborted" }] });
     expect(record().outcome).toBe("cancelled");
   }
@@ -435,7 +487,7 @@ test("successful retry needs a new terminal envelope and clears earlier failure"
   idle = false; await emit("agent_start"); const run = record().run_id;
   await emit("agent_end", { messages: [{ role: "assistant", stopReason: "error" }], willContinue: true });
   await emit("auto_retry_start"); idle = true;
-  await emit("auto_retry_end", { success: true }); tick();
+  await emit("auto_retry_end", { success: true }); await tick();
   expect(record().outcome).toBeNull();
   await emit("agent_start"); await emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
   expect(record()).toMatchObject({ status: "done", outcome: "completed", run_id: run });
@@ -474,7 +526,7 @@ test("compaction cancellation survives a trailing pre-recovery error envelope", 
   await emit("auto_compaction_end", { aborted: true, willRetry: false });
   idle = true;
   await emit("agent_end", { messages: [{ role: "assistant", stopReason: "error" }] });
-  tick();
+  await tick();
   expect(record().outcome).toBe("cancelled");
   idle = false; await emit("agent_start"); idle = true;
   await emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });

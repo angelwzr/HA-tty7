@@ -4,6 +4,10 @@ Changes are grouped by release. **Unreleased** describes local work, not a publi
 
 ## [Unreleased]
 
+### Fixed
+
+- Slow status writes no longer block the Oh My Pi UI.
+
 ## [0.4.7] - 2026-10-23
 
 ### Fixed
