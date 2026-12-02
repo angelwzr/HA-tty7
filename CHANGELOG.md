@@ -4,6 +4,8 @@ Changes are grouped by release. **Unreleased** describes local work, not a publi
 
 ## [Unreleased]
 
+## [0.4.8] - 2026-12-02
+
 ### Fixed
 
 - Slow status writes no longer block the Oh My Pi UI.
@@ -240,7 +242,8 @@ Changes are grouped by release. **Unreleased** describes local work, not a publi
 - Bundled card, visual editor and automatic frontend loading.
 - Host-bound HTTPS ingestion, freshness handling, restoration and optional notifications.
 
-[Unreleased]: https://github.com/angelwzr/HA-tty7/compare/v0.4.7...HEAD
+[Unreleased]: https://github.com/angelwzr/HA-tty7/compare/v0.4.8...HEAD
+[0.4.8]: https://github.com/angelwzr/HA-tty7/compare/v0.4.7...v0.4.8
 [0.4.7]: https://github.com/angelwzr/HA-tty7/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/angelwzr/HA-tty7/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/angelwzr/HA-tty7/compare/v0.4.4...v0.4.5

@@ -52,7 +52,7 @@ The browser reads Home Assistant entities only. There is **no MQTT broker, separ
 
 Display support and notification support are different. Detection alone does not prove that a main run has genuinely finished.
 
-| Agent | Status and metadata source | Notifications in 0.4.7 |
+| Agent | Status and metadata source | Notifications in 0.4.8 |
 | --- | --- | --- |
 | Oh My Pi | Managed native extension; main-session status, selected model/thinking level, owner-scoped background work and opt-in full session name | Confirmed finishes, blocking questions/approvals and terminal failures |
 | Claude Code | Stock tty7 integration; only metadata tty7 actually reports | Silent: stock-only status lacks the required event proof |
@@ -97,7 +97,7 @@ Download the pinned installer:
 
 ```sh
 curl --fail --show-error --location --proto '=https' --tlsv1.2 \
-  https://raw.githubusercontent.com/angelwzr/HA-tty7/v0.4.7/install.py \
+  https://raw.githubusercontent.com/angelwzr/HA-tty7/v0.4.8/install.py \
   --output install-ha-tty7.py
 ```
 

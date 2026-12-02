@@ -1,6 +1,6 @@
 # Install HA-tty7
 
-> Use matching 0.4.7 integration and collector versions. Update/restart HA first, then run the reporter installer. This settings/theme update does not change the OMP extension or require another agent-session restart. Sessions still using a pre-0.4.6 reporter need the previously documented restart for native full names.
+> Use matching 0.4.8 integration and collector versions. Update/restart HA first, then run the reporter installer. This update changes the OMP reporter. Run `/restart` in existing OMP sessions after foreground and background work finishes to load the fix.
 
 ## Home Assistant
 
@@ -24,7 +24,7 @@ Download the pinned installer, review it, then run it:
 
 ```sh
 curl --fail --show-error --location --proto '=https' --tlsv1.2 \
-  https://raw.githubusercontent.com/angelwzr/HA-tty7/v0.4.7/install.py \
+  https://raw.githubusercontent.com/angelwzr/HA-tty7/v0.4.8/install.py \
   --output install-ha-tty7.py
 python3 install-ha-tty7.py
 ```
